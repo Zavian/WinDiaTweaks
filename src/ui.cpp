@@ -9423,6 +9423,8 @@ bool Ui_Tick() {
         UpdateTidyTabs();
         stage = "media";
         Media_Tick();
+        stage = "recentlyClosed";
+        Closed_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
