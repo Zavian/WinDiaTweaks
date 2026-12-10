@@ -233,14 +233,7 @@ thread_local bool t_primed = false;  // (rings found at the first scan are downl
 // A start seen while the button wasn't laid out yet: retried each tick for a while.
 thread_local winrt::weak_ref<mux::FrameworkElement> t_pending;
 thread_local double t_pendingSince = 0;
-// Each button's visibility at the last tick: Dia shows the button as the session's first download starts.
-struct HostSeen {
-    winrt::weak_ref<mux::FrameworkElement> host;
-    bool visible = false;
-};
-thread_local std::vector<HostSeen> t_hostSeen;
 thread_local size_t t_loggedHosts = ~(size_t)0;
-thread_local double t_firstTick = 0;
 
 void Started(const mux::FrameworkElement& host, const char* why) {
     double now = NowMs();
@@ -324,23 +317,6 @@ void DownloadAnim_Tick() {
                 (int)(ring.Visibility() == mux::Visibility::Visible));
             Check(ring);
         }
-        // The button appearing (collapsed until the session's first download) is a start too.
-        std::erase_if(t_hostSeen, [](const HostSeen& h) { return !h.host.get(); });
-        for (auto& href : t_hosts) {
-            auto host = href.get();
-            if (!host) continue;
-            bool vis = host.Visibility() == mux::Visibility::Visible;
-            HostSeen* seen = nullptr;
-            for (auto& h : t_hostSeen)
-                if (h.host.get() == host) seen = &h;
-            if (!seen) {
-                t_hostSeen.push_back({href, vis});
-                continue;
-            }
-            // (not in the first seconds: the Downloads button tweak moves and re-shows the button then)
-            if (vis && !seen->visible && t_primed && NowMs() - t_firstTick > 5000) Started(host, "button shown");
-            seen->visible = vis;
-        }
         if (auto p = t_pending.get()) {
             if (Launch(p) || NowMs() - t_pendingSince > 2000) t_pending = nullptr;
         }
@@ -348,7 +324,6 @@ void DownloadAnim_Tick() {
             t_loggedHosts = t_hosts.size();
             Log("download animation: %d downloads button(s) found", (int)t_loggedHosts);
         }
-        if (!t_primed) t_firstTick = NowMs();
         t_primed = true;
     } catch (winrt::hresult_error const& e) {
         Log("download animation: tick 0x%08lx", (unsigned long)e.code());
