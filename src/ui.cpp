@@ -8411,6 +8411,7 @@ struct BarBlurEffect : winrt::implements<BarBlurEffect, winrt::Windows::Graphics
 
 static thread_local winrt::weak_ref<muxc::Grid> t_backdrop;
 static thread_local float t_backdropSigma = -1;
+static thread_local bool t_blurFxFailed = false;  // our own blur effect refused: acrylic instead
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_shadowedBar;
 static thread_local muxm::Shadow t_barShadowWas{nullptr};  // Dia's own, put back when the bar closes
 static thread_local winrt::Windows::Foundation::Numerics::float3 t_barTranslationWas{};
@@ -8494,23 +8495,46 @@ static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::Fr
     if (sigma != t_backdropSigma) {
         using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
         t_backdropSigma = sigma;
-        if (sigma <= 0) {
-            ElementCompositionPreview::SetElementChildVisual(g, nullptr);
-        } else {
+        ElementCompositionPreview::SetElementChildVisual(g, nullptr);
+        g.Children().Clear();
+        if (sigma > 0 && !t_blurFxFailed) {
+            const char* step = "compositor";
             try {
                 auto comp = ElementCompositionPreview::GetElementVisual(g).Compositor();
                 auto fx = winrt::make_self<BarBlurEffect>();
                 fx->sigma = sigma;
                 fx->source = winrt::Microsoft::UI::Composition::CompositionEffectSourceParameter(L"backdrop");
-                auto brush = comp.CreateEffectFactory(fx.as<winrt::Windows::Graphics::Effects::IGraphicsEffect>()).CreateBrush();
-                brush.SetSourceParameter(L"backdrop", comp.CreateBackdropBrush());
+                step = "effect factory";
+                auto factory = comp.CreateEffectFactory(fx.as<winrt::Windows::Graphics::Effects::IGraphicsEffect>());
+                step = "effect brush";
+                auto brush = factory.CreateBrush();
+                step = "backdrop brush";
+                auto backdrop = comp.CreateBackdropBrush();
+                step = "source";
+                brush.SetSourceParameter(L"backdrop", backdrop);
+                step = "sprite";
                 auto sprite = comp.CreateSpriteVisual();
                 sprite.Brush(brush);
                 sprite.RelativeSizeAdjustment({1, 1});
                 ElementCompositionPreview::SetElementChildVisual(g, sprite);
             } catch (winrt::hresult_error const& e) {
-                Log("Ctrl+T bar: blur failed 0x%08x", (unsigned)e.code());
+                Log("Ctrl+T bar: blur (%s) failed 0x%08x, using acrylic", step, (unsigned)e.code());
+                t_blurFxFailed = true;
             }
+        }
+        // Fallback: XAML's in-app acrylic (fixed blur), clear of tint; the level sets how much of it shows.
+        if (sigma > 0 && t_blurFxFailed) {
+            muxc::Border frost;
+            muxm::AcrylicBrush acrylic;
+            acrylic.TintColor({255, 0, 0, 0});
+            acrylic.TintOpacity(0);
+            acrylic.TintLuminosityOpacity(0);
+            acrylic.FallbackColor({0, 0, 0, 0});
+            acrylic.AlwaysUseFallback(false);
+            frost.Background(acrylic);
+            frost.Opacity(sigma <= 6 ? 0.55 : sigma <= 12 ? 0.8 : 1.0);
+            frost.IsHitTestVisible(false);
+            g.Children().Append(frost);
         }
     }
     g.IsHitTestVisible(true);
