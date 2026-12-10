@@ -98,6 +98,10 @@ void Media_Tick();
 // Runs every timer tick on each UI thread.
 void Closed_Tick();
 
+// ---- provided by downloads.cpp (Downloads button: by the logo, with Dia's list opened under it)
+// Runs every timer tick on each UI thread.
+void Downloads_Tick();
+
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
 void Peek_Tick();
