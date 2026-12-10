@@ -8071,8 +8071,11 @@ static muxc::RichEditBox FocusedNewTabBox() {
 
 static void OpenTextInNewTab(const std::wstring& text);
 
-// Enter in the Ctrl+T bar: take what's typed (with Dia's autocomplete), close the bar, open a real new
-// tab, and submit the text in that tab's box. The current tab is never touched.
+// Enter in the Ctrl+T bar: Dia's own Ctrl+Alt+Shift+Enter, which opens the bar's result in a new tab
+// straight away. The current tab is never touched. Only sent from here: Enter in this bar, with Dia in
+// front (the key hook lets an Enter with modifiers through). Before, the bar was closed, a new tab
+// opened and the text re-typed into its box, which took up to a second or more. (Alt+Enter alone is
+// Dia's split view.)
 static void SubmitInNewTab() {
     auto q = FocusedQueryBox().try_as<muxc::RichEditBox>();
     if (!q) return;
@@ -8082,13 +8085,19 @@ static void SubmitInNewTab() {
     while (!text.empty() && iswspace(text.back())) text.pop_back();
     t_newTabMode = false;
     g_arcEnterSubmits = false;
-    SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
-    if (text.empty()) return;
-    OpenTextInNewTab(text);
+    if (text.empty()) {
+        SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+        return;
+    }
+    SendKeys({{VK_CONTROL, true}, {VK_MENU, true}, {VK_SHIFT, true}, {VK_RETURN, true},
+              {VK_RETURN, false}, {VK_SHIFT, false}, {VK_MENU, false}, {VK_CONTROL, false}});
+    Log("arc: Ctrl+T bar -> Ctrl+Alt+Shift+Enter (new tab)");
 }
 
 // Opens a real new tab and submits the text in its box (also used by Peek's "open as tab").
+static thread_local double t_relayStart = 0;  // (for the log: how long each step of the relay takes)
 static void OpenTextInNewTab(const std::wstring& text) {
+    t_relayStart = NowMs();
     t_pendingQuery = text;
     t_relayText = text;
     if (ArcWindowsOn()) LayoutArcWinSafe([](const ArcWinBar&) { return true; });  // the new address, now
@@ -8143,6 +8152,7 @@ static void OpenTextInNewTab(const std::wstring& text) {
                 t_typedQuery = t_pendingQuery;
                 t_pendingQuery.clear();
                 t_relayBox = winrt::make_weak(box);
+                Log("relay: new tab's box focused +%.0f ms, typed", now - t_relayStart);
                 t_relayStep = Relay::WaitText;
                 t_relayAt = 0;
                 t_enterTries = 0;
@@ -8157,6 +8167,7 @@ static void OpenTextInNewTab(const std::wstring& text) {
             if (box && t_relayAt == 0 && holdsText(box)) t_relayAt = now;
             if ((t_relayAt != 0 && now - t_relayAt >= 120) || (done && box)) {
                 SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});  // open it
+                Log("relay: Enter +%.0f ms", now - t_relayStart);
                 t_enterTries = 1;
                 t_relayAt = now;
                 t_relayStep = Relay::Verify;
@@ -8170,6 +8181,7 @@ static void OpenTextInNewTab(const std::wstring& text) {
             bool stuck = box && box == FocusedNewTabBox() && holdsText(box);
             if (!stuck) {
                 done = true;
+                Log("relay: left the New Tab page +%.0f ms after %d Enter(s)", now - t_relayStart, t_enterTries);
             } else if (now - t_relayAt >= 350 && t_enterTries < 4) {
                 SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
                 t_enterTries++;
