@@ -116,6 +116,10 @@ void Unfocused_Tick();
 // ---- provided by dlanim.cpp (Download animation: a chip flies into the downloads button)
 void DownloadAnim_Tick();
 
+// ---- provided by hibernate.cpp (Hibernate idle tabs: fade them; Close old tabs on startup)
+// Runs every timer tick on each UI thread.
+void Hibernate_Tick();
+
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
 void Peek_Tick();
