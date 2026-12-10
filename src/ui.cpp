@@ -38,6 +38,8 @@
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
@@ -8045,10 +8047,12 @@ static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys) {  // (v
 
 // Ctrl+T bar polish (defined further down).
 static thread_local winrt::weak_ref<muxc::RichEditBox> t_barBox;  // the open Ctrl+T bar's box
+static void SnapWindow(HWND w);
 static void RestoreBarText(const muxc::RichEditBox& box);
 static void ForgetBarText(const mux::UIElement& e);
 
 static void StartNewTabMode() {
+    SnapWindow(GetForegroundWindow());  // the page as it is, before the bar shows (backdrop blur)
     t_newTabMode = true;
     // Ctrl is usually still held from Ctrl+T, so only L needs pressing; otherwise press Ctrl+L.
     if (GetAsyncKeyState(VK_CONTROL) & 0x8000) SendKeys({{'L', true}, {'L', false}});
@@ -8384,54 +8388,38 @@ static void KeepBarWindowActive(HWND w) {
 }
 
 // ---- Backdrop
-// D2D's Gaussian blur as a composition effect (no Win2D in Dia): blurs what's behind the backdrop.
-struct BarBlurEffect : winrt::implements<BarBlurEffect, winrt::Windows::Graphics::Effects::IGraphicsEffect,
-                                         winrt::Windows::Graphics::Effects::IGraphicsEffectSource,
-                                         ABI::Windows::Graphics::Effects::IGraphicsEffectD2D1Interop> {
-    float sigma = 12;
-    winrt::Windows::Graphics::Effects::IGraphicsEffectSource source{nullptr};
-    winrt::hstring name = L"Blur";
-    winrt::hstring Name() { return name; }
-    void Name(winrt::hstring const& n) { name = n; }
-    IFACEMETHODIMP GetEffectId(GUID* id) override {
-        *id = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};  // CLSID_D2D1GaussianBlur
-        return S_OK;
+// The page is drawn by Chromium in windows of its own, under Dia's XAML, so composition brushes (backdrop,
+// acrylic) can't see it. The blur is a snapshot instead: the window's picture from the screen, taken on
+// Ctrl+T before the bar shows, shrunk, blurred and darkened, as the backdrop's background.
+static thread_local std::vector<uint32_t> t_snap;  // the window's client area at 1/kSnapScale, BGRA
+static thread_local int t_snapW = 0, t_snapH = 0, t_snapGen = 0;
+static const int kSnapScale = 4;
+
+// One box-blur pass along `lines` lines of n pixels (step apart; lines stride apart). Three passes each
+// way come close to a Gaussian of about r.
+static void BoxPass(uint32_t* px, int n, int lines, int step, int stride, int r) {
+    std::vector<uint32_t> line(n);
+    int d = 2 * r + 1;
+    for (int l = 0; l < lines; l++) {
+        uint32_t* p = px + (size_t)l * stride;
+        for (int i = 0; i < n; i++) line[i] = p[(size_t)i * step];
+        int s[3] = {0, 0, 0};
+        auto add = [&](int i, int sign) {
+            uint32_t c = line[(std::clamp)(i, 0, n - 1)];
+            s[0] += sign * (int)(c & 255), s[1] += sign * (int)((c >> 8) & 255), s[2] += sign * (int)((c >> 16) & 255);
+        };
+        for (int i = -r; i <= r; i++) add(i, 1);
+        for (int i = 0; i < n; i++) {
+            p[(size_t)i * step] = 0xFF000000u | (uint32_t)(s[2] / d) << 16 | (uint32_t)(s[1] / d) << 8 | (uint32_t)(s[0] / d);
+            add(i + r + 1, 1);
+            add(i - r, -1);
+        }
     }
-    IFACEMETHODIMP GetNamedPropertyMapping(LPCWSTR n, UINT* i, ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING* m) override {
-        if (_wcsicmp(n, L"BlurAmount") != 0) return E_INVALIDARG;
-        *i = 0;  // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
-        *m = ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
-        return S_OK;
-    }
-    IFACEMETHODIMP GetPropertyCount(UINT* c) override {
-        *c = 3;
-        return S_OK;
-    }
-    IFACEMETHODIMP GetProperty(UINT i, ABI::Windows::Foundation::IPropertyValue** v) override {
-        wf::IInspectable p;
-        if (i == 0) p = wf::PropertyValue::CreateSingle(sigma);
-        else if (i == 1) p = wf::PropertyValue::CreateUInt32(1);  // D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
-        else if (i == 2) p = wf::PropertyValue::CreateUInt32(1);  // D2D1_BORDER_MODE_HARD: no fading edges
-        else return E_INVALIDARG;
-        auto pv = p.as<wf::IPropertyValue>();
-        *v = reinterpret_cast<ABI::Windows::Foundation::IPropertyValue*>(winrt::detach_abi(pv));
-        return S_OK;
-    }
-    IFACEMETHODIMP GetSource(UINT i, ABI::Windows::Graphics::Effects::IGraphicsEffectSource** s) override {
-        if (i != 0 || !source) return E_INVALIDARG;
-        auto copy = source;
-        *s = reinterpret_cast<ABI::Windows::Graphics::Effects::IGraphicsEffectSource*>(winrt::detach_abi(copy));
-        return S_OK;
-    }
-    IFACEMETHODIMP GetSourceCount(UINT* c) override {
-        *c = 1;
-        return S_OK;
-    }
-};
+}
 
 static thread_local winrt::weak_ref<muxc::Grid> t_backdrop;
 static thread_local float t_backdropSigma = -1;
-static thread_local bool t_blurFxFailed = false;  // our own blur effect refused: acrylic instead
+static thread_local int t_backdropGen = -1;  // the snapshot the backdrop shows
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_shadowedBar;
 static thread_local muxm::Shadow t_barShadowWas{nullptr};  // Dia's own, put back when the bar closes
 static thread_local winrt::Windows::Foundation::Numerics::float3 t_barTranslationWas{};
@@ -8454,6 +8442,69 @@ static int BarDimPercent() {
     if (!Engine_TweakOn(L"floatingBarDim")) return 0;
     int p = _wtoi(Engine_TweakValue(L"floatingBarDim").c_str());
     return (std::clamp)(p, 0, 90);
+}
+
+// Ctrl+T, before the bar shows: keeps the window's picture (as on screen, page included) for the blur.
+static void SnapWindow(HWND w) {
+    if (auto g = t_backdrop.get(); g && g.Opacity() > 0) return;  // already open: keep the page's picture
+    t_snap.clear();
+    t_snapW = t_snapH = 0;
+    t_snapGen++;
+    RECT rc;
+    if (!w || BarBlurSigma() <= 0 || !GetClientRect(w, &rc)) return;
+    POINT o{0, 0};
+    ClientToScreen(w, &o);
+    int sw = rc.right / kSnapScale, sh = rc.bottom / kSnapScale;
+    if (sw <= 0 || sh <= 0) return;
+    HDC screen = GetDC(nullptr), dst = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), sw, -sh, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib && bits) {
+        HGDIOBJ old = SelectObject(dst, dib);
+        SetStretchBltMode(dst, HALFTONE);
+        SetBrushOrgEx(dst, 0, 0, nullptr);
+        if (StretchBlt(dst, 0, 0, sw, sh, screen, o.x, o.y, rc.right, rc.bottom, SRCCOPY)) {
+            GdiFlush();
+            t_snap.assign((uint32_t*)bits, (uint32_t*)bits + (size_t)sw * sh);
+            t_snapW = sw, t_snapH = sh;
+        } else {
+            Log("Ctrl+T bar: blur (screen copy) failed %lu, dim only", GetLastError());
+        }
+        SelectObject(dst, old);
+    } else {
+        Log("Ctrl+T bar: blur (bitmap %dx%d) failed, dim only", sw, sh);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(dst);
+    ReleaseDC(nullptr, screen);
+}
+
+// The snapshot's part under the backdrop (DIPs from the window's top left), blurred and darkened.
+static muxm::ImageBrush SnapBrush(double x, double y, double w, double h, double scale, float sigma, int dim) {
+    double k = scale / kSnapScale;  // DIPs -> snapshot pixels
+    int x0 = (std::clamp)((int)std::lround(x * k), 0, t_snapW), y0 = (std::clamp)((int)std::lround(y * k), 0, t_snapH);
+    int x1 = (std::clamp)((int)std::lround((x + w) * k), x0, t_snapW), y1 = (std::clamp)((int)std::lround((y + h) * k), y0, t_snapH);
+    int cw = x1 - x0, ch = y1 - y0;
+    if (cw <= 0 || ch <= 0) return nullptr;
+    std::vector<uint32_t> px((size_t)cw * ch);
+    for (int r = 0; r < ch; r++) memcpy(&px[(size_t)r * cw], &t_snap[(size_t)(y0 + r) * t_snapW + x0], (size_t)cw * 4);
+    int rad = (std::max)(1, (int)std::lround(sigma * k));
+    for (int pass = 0; pass < 3; pass++) {
+        BoxPass(px.data(), cw, ch, 1, cw, rad);   // rows
+        BoxPass(px.data(), ch, cw, cw, 1, rad);   // columns
+    }
+    uint32_t keep = 100 - dim;
+    for (auto& c : px)
+        c = 0xFF000000u | ((c >> 16 & 255) * keep / 100) << 16 | ((c >> 8 & 255) * keep / 100) << 8 | (c & 255) * keep / 100;
+    muxm::Imaging::WriteableBitmap wb(cw, ch);
+    memcpy(wb.PixelBuffer().data(), px.data(), px.size() * 4);
+    wb.Invalidate();
+    muxm::ImageBrush b;
+    b.ImageSource(wb);
+    b.Stretch(muxm::Stretch::Fill);
+    return b;
 }
 
 static void HideBarBackdrop() {
@@ -8487,6 +8538,7 @@ static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::Fr
         });
         t_backdrop = winrt::make_weak(g);
         t_backdropSigma = -1;
+        t_backdropGen = -1;
     }
     if (muxm::VisualTreeHelper::GetParent(g) != panel) {
         if (auto old = muxm::VisualTreeHelper::GetParent(g).try_as<muxc::Panel>()) {
@@ -8508,54 +8560,33 @@ static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::Fr
     if (std::abs(muxc::Canvas::GetLeft(g) - areaL) > 0.5) muxc::Canvas::SetLeft(g, areaL);
     if (std::abs(g.Width() - w) > 0.5 || std::isnan(g.Width())) g.Width(w);
     if (std::abs(g.Height() - h) > 0.5 || std::isnan(g.Height())) g.Height(h);
-    // Dim: the grid's own background. Blur: a sprite on top that blurs what's behind (the dimmed page).
-    winrt::Windows::UI::Color black{(uint8_t)(dim * 255 / 100), 0, 0, 0};
-    auto bg = g.Background().try_as<muxm::SolidColorBrush>();
-    if (!bg || bg.Color() != black) g.Background(muxm::SolidColorBrush(black));
-    if (sigma != t_backdropSigma) {
-        using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
-        t_backdropSigma = sigma;
-        ElementCompositionPreview::SetElementChildVisual(g, nullptr);
-        g.Children().Clear();
-        if (sigma > 0 && !t_blurFxFailed) {
-            const char* step = "compositor";
+    // Blur: the Ctrl+T snapshot of this area, blurred and darkened. Else (or without a snapshot) the dim alone.
+    bool snapped = false;
+    if (sigma > 0 && t_snapW > 0) {
+        if (t_backdropGen == t_snapGen && sigma == t_backdropSigma) {
+            snapped = g.Background().try_as<muxm::ImageBrush>() != nullptr;
+        } else {
+            t_backdropGen = t_snapGen, t_backdropSigma = sigma;
+            const char* step = "position";
             try {
-                auto comp = ElementCompositionPreview::GetElementVisual(g).Compositor();
-                auto fx = winrt::make_self<BarBlurEffect>();
-                fx->sigma = sigma;
-                fx->source = winrt::Microsoft::UI::Composition::CompositionEffectSourceParameter(L"backdrop");
-                step = "effect factory";
-                auto factory = comp.CreateEffectFactory(fx.as<winrt::Windows::Graphics::Effects::IGraphicsEffect>());
-                step = "effect brush";
-                auto brush = factory.CreateBrush();
-                step = "backdrop brush";
-                auto backdrop = comp.CreateBackdropBrush();
-                step = "source";
-                brush.SetSourceParameter(L"backdrop", backdrop);
-                step = "sprite";
-                auto sprite = comp.CreateSpriteVisual();
-                sprite.Brush(brush);
-                sprite.RelativeSizeAdjustment({1, 1});
-                ElementCompositionPreview::SetElementChildVisual(g, sprite);
+                auto p = panel.TransformToVisual(nullptr).TransformPoint({0, 0});
+                step = "blurred picture";
+                if (auto b = SnapBrush(p.X + areaL, p.Y, w, h, layout.XamlRoot().RasterizationScale(), sigma, dim)) {
+                    step = "background";
+                    g.Background(b);
+                    snapped = true;
+                } else {
+                    Log("Ctrl+T bar: blur (crop) found no picture under the backdrop, dim only");
+                }
             } catch (winrt::hresult_error const& e) {
-                Log("Ctrl+T bar: blur (%s) failed 0x%08x, using acrylic", step, (unsigned)e.code());
-                t_blurFxFailed = true;
+                Log("Ctrl+T bar: blur (%s) failed 0x%08x, dim only", step, (unsigned)e.code());
             }
         }
-        // Fallback: XAML's in-app acrylic (fixed blur), clear of tint; the level sets how much of it shows.
-        if (sigma > 0 && t_blurFxFailed) {
-            muxc::Border frost;
-            muxm::AcrylicBrush acrylic;
-            acrylic.TintColor({255, 0, 0, 0});
-            acrylic.TintOpacity(0);
-            acrylic.TintLuminosityOpacity(0);
-            acrylic.FallbackColor({0, 0, 0, 0});
-            acrylic.AlwaysUseFallback(false);
-            frost.Background(acrylic);
-            frost.Opacity(sigma <= 6 ? 0.55 : sigma <= 12 ? 0.8 : 1.0);
-            frost.IsHitTestVisible(false);
-            g.Children().Append(frost);
-        }
+    }
+    if (!snapped) {
+        winrt::Windows::UI::Color black{(uint8_t)(dim * 255 / 100), 0, 0, 0};
+        auto bg = g.Background().try_as<muxm::SolidColorBrush>();
+        if (!bg || bg.Color() != black) g.Background(muxm::SolidColorBrush(black));
     }
     g.IsHitTestVisible(true);
     if (g.Opacity() != 1) g.Opacity(1);
