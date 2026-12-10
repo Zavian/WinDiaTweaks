@@ -606,6 +606,8 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
         controls.Children().Append(box);
     } else if (key == L"profileEmoji") {
         // (its option holds every profile's emoji: chosen in Settings > Profiles and the profile menu, not here)
+    } else if (key == L"layout") {
+        // (its option holds every size set in the Layout editor, opened from the row below: not a text box)
     } else if (!t.value.empty()) {
         muxc::TextBox box;
         box.Text(t.value);
