@@ -163,11 +163,13 @@ wf::Point StartPoint(const mux::XamlRoot& root) {
     return {x, y};
 }
 
-void Launch(const mux::FrameworkElement& host) {
-    if (!host.XamlRoot() || host.ActualWidth() <= 0) return;
+// False when the button isn't laid out yet (Dia shows it as the session's first download starts): the
+// caller tries again on the next ticks.
+bool Launch(const mux::FrameworkElement& host) {
+    if (!host.XamlRoot() || host.ActualWidth() <= 0 || host.Visibility() != mux::Visibility::Visible) return false;
     if (!winrt::Windows::UI::ViewManagement::UISettings().AnimationsEnabled()) {
         Log("download animation: skipped (Windows animation effects are off)");
-        return;
+        return true;
     }
     auto root = host.XamlRoot();
     auto c = host.TransformToVisual(nullptr).TransformPoint({(float)host.ActualWidth() / 2, (float)host.ActualHeight() / 2});
@@ -214,6 +216,7 @@ void Launch(const mux::FrameworkElement& host) {
             }
         });
     Log("download animation: launched");
+    return true;
 }
 
 struct Watched {
@@ -227,12 +230,26 @@ thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> t_hosts;
 thread_local unsigned long long t_revision = ~0ull;
 thread_local double t_lastLaunch = 0;
 thread_local bool t_primed = false;  // (rings found at the first scan are downloads already running)
+// A start seen while the button wasn't laid out yet: retried each tick for a while.
+thread_local winrt::weak_ref<mux::FrameworkElement> t_pending;
+thread_local double t_pendingSince = 0;
+// Each button's visibility at the last tick: Dia shows the button as the session's first download starts.
+struct HostSeen {
+    winrt::weak_ref<mux::FrameworkElement> host;
+    bool visible = false;
+};
+thread_local std::vector<HostSeen> t_hostSeen;
+thread_local size_t t_loggedHosts = ~(size_t)0;
 
-void Started(const mux::FrameworkElement& host) {
+void Started(const mux::FrameworkElement& host, const char* why) {
     double now = NowMs();
     if (now - t_lastLaunch < 800) return;  // (one flight for a burst)
     t_lastLaunch = now;
-    Launch(host);
+    Log("download animation: start seen (%s)", why);
+    if (!Launch(host)) {
+        t_pending = winrt::make_weak(host);
+        t_pendingSince = now;
+    }
 }
 
 // Dia shows the ring (Visibility is bound) and/or activates it while a download runs: either flips.
@@ -243,8 +260,11 @@ void Check(const muxc::ProgressRing& r) {
     for (auto& w : t_watched) {
         if (w.ring.get() != r) continue;
         bool now = Running(r);
+        if (now != w.running)
+            Log("download animation: ring active=%d visible=%d", (int)r.IsActive(),
+                (int)(r.Visibility() == mux::Visibility::Visible));
         if (now && !w.running)
-            if (auto h = w.host.get()) Started(h);
+            if (auto h = w.host.get()) Started(h, "ring");
         w.running = now;
     }
 }
@@ -299,7 +319,33 @@ void DownloadAnim_Tick() {
             // later is the session's first download.
             w.running = !t_primed && Running(ring);
             t_watched.push_back(w);
+            Log("download animation: watching a progress ring (active=%d visible=%d)", (int)ring.IsActive(),
+                (int)(ring.Visibility() == mux::Visibility::Visible));
             Check(ring);
+        }
+        // The button appearing (collapsed until the session's first download) is a start too.
+        std::erase_if(t_hostSeen, [](const HostSeen& h) { return !h.host.get(); });
+        for (auto& href : t_hosts) {
+            auto host = href.get();
+            if (!host) continue;
+            bool vis = host.Visibility() == mux::Visibility::Visible;
+            HostSeen* seen = nullptr;
+            for (auto& h : t_hostSeen)
+                if (h.host.get() == host) seen = &h;
+            if (!seen) {
+                t_hostSeen.push_back({href, vis});
+                if (vis && t_primed) Started(host, "button added");  // (a button made for the first download)
+                continue;
+            }
+            if (vis && !seen->visible && t_primed) Started(host, "button shown");
+            seen->visible = vis;
+        }
+        if (auto p = t_pending.get()) {
+            if (Launch(p) || NowMs() - t_pendingSince > 2000) t_pending = nullptr;
+        }
+        if (t_hosts.size() != t_loggedHosts) {
+            t_loggedHosts = t_hosts.size();
+            Log("download animation: %d downloads button(s) found", (int)t_loggedHosts);
         }
         t_primed = true;
     } catch (winrt::hresult_error const& e) {
