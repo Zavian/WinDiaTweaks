@@ -8043,6 +8043,11 @@ static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys) {  // (v
     SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
 }
 
+// Ctrl+T bar polish (defined further down).
+static thread_local winrt::weak_ref<muxc::RichEditBox> t_barBox;  // the open Ctrl+T bar's box
+static void RestoreBarText(const muxc::RichEditBox& box);
+static void ForgetBarText(const mux::UIElement& e);
+
 static void StartNewTabMode() {
     t_newTabMode = true;
     // Ctrl is usually still held from Ctrl+T, so only L needs pressing; otherwise press Ctrl+L.
@@ -8239,7 +8244,6 @@ void Ui_OpenInNewTab(const std::wstring& text) {
 //     and the box keeps focus: Win+V's paste lands in it. Escape or a click in Dia closes it.
 
 static thread_local std::map<HWND, std::wstring> t_barSaved;  // window -> text to bring back
-static thread_local winrt::weak_ref<muxc::RichEditBox> t_barBox;  // the open Ctrl+T bar's box
 static std::atomic<bool> g_arcPassEsc{false};  // let our own Escape through to Dia once
 static const UINT WM_ARC_ESC = WM_APP + 0x3b3;
 
