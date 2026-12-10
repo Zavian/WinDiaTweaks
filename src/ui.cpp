@@ -9425,6 +9425,8 @@ bool Ui_Tick() {
         Media_Tick();
         stage = "recentlyClosed";
         Closed_Tick();
+        stage = "downloadsButton";
+        Downloads_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
