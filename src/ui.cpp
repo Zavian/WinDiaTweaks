@@ -9990,6 +9990,8 @@ bool Ui_Tick() {
         Layout_Tick();
         stage = "unfocusedDim";
         Unfocused_Tick();
+        stage = "downloadAnimation";
+        DownloadAnim_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
