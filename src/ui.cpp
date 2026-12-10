@@ -1202,6 +1202,10 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
     }
+    if (sections.count(L"Layout"))
+        sections[L"Layout"].push_back(ButtonRow(L"\xE70F", L"Layout editor",
+                                                L"Tab sizes, spacing and grain, changed live in your browser window.",
+                                                L"Open editor", [] { Layout_OpenEditor(); }));
     for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
 
     stack.Children().Append(Section(
@@ -9439,6 +9443,8 @@ bool Ui_Tick() {
         Closed_Tick();
         stage = "downloadsButton";
         Downloads_Tick();
+        stage = "layout";
+        Layout_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
