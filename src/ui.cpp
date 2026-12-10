@@ -26,6 +26,9 @@
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.Effects.h>
+#include <windows.graphics.effects.interop.h>
+#include <commctrl.h>
 #include <cmath>
 #include <climits>
 #include <limits>
@@ -6907,6 +6910,9 @@ static bool SidebarDocked(const mux::XamlRoot& root) {
 }
 
 static bool InNewTabMode();
+static void BarLayoutClosed();
+static void HideBarBackdrop();
+static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar);
 
 // Puts a bar we sized back to Dia's own layout (Dia positions it itself each time it opens).
 static void UnplaceCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
@@ -7024,12 +7030,16 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     bool lifted = t_lift.popup && t_lift.layout.get() == layout;
     // Closing: leave a lifted card where it is (collapsed, so not shown). Moving it mid-close cuts Dia's
     // closing short, and Dia then never starts the page's loading animation in the pill.
-    if (layout.Visibility() != mux::Visibility::Visible) return;
     auto bar = FindVisual(layout, [](const mux::DependencyObject& d) {
         auto fe = d.try_as<mux::FrameworkElement>();
         return fe && fe.Name() == L"CommandBarContainerRoot";
     }).try_as<mux::FrameworkElement>();
+    if (layout.Visibility() != mux::Visibility::Visible) {
+        if (bar) BarLayoutClosed();
+        return;
+    }
     if (!bar) return;  // some other popover (site menu, ...): leave it alone
+    if (!InNewTabMode()) HideBarBackdrop();
     // Centered over the page: the Ctrl+T bar (Floating new tab bar patch), and every bar in Arc (Windows).
     bool floating = InNewTabMode() || ArcWindowsOn();
     bool arc = ArcSidebarOn();
@@ -7098,6 +7108,7 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
         }
     if (layout.MaxWidth() != width) layout.MaxWidth(width);
     layout.HorizontalAlignment(mux::HorizontalAlignment::Left);
+    if (floating && InNewTabMode()) UpdateBarBackdrop(layout, bar);
 }
 
 static void HookCommandBarPopovers() {
@@ -8043,7 +8054,11 @@ static void StartNewTabMode() {
     t_clearToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
         bool done = --t_clearFrames <= 0;
         if (auto q = FocusedQueryBox()) {
-            if (auto reb = q.try_as<muxc::RichEditBox>()) reb.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, L"");
+            if (auto reb = q.try_as<muxc::RichEditBox>()) {
+                reb.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, L"");
+                t_barBox = winrt::make_weak(reb);
+                RestoreBarText(reb);
+            }
             g_arcEnterSubmits = t_newTabMode;
             done = true;
         }
@@ -8085,6 +8100,7 @@ static void SubmitInNewTab() {
     while (!text.empty() && iswspace(text.back())) text.pop_back();
     t_newTabMode = false;
     g_arcEnterSubmits = false;
+    ForgetBarText(q);  // opened: next time the bar starts empty
     if (text.empty()) {
         SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
         return;
@@ -8209,6 +8225,309 @@ void Ui_OpenInNewTab(const std::wstring& text) {
     }
 }
 
+// ---------------------------------------------------------------- Ctrl+T bar polish
+// Three extras for the Floating new tab bar, each with its own row in Patches:
+//   * Backdrop (floatingBarBlur, floatingBarDim): the page behind the open bar is blurred and darkened,
+//     the bar gets a soft shadow. Only the page: a docked sidebar stays as it is. A click on the backdrop
+//     closes the bar, like Escape.
+//   * Remember text (floatingBarRemember): what you typed comes back the next time the bar opens, until
+//     Enter opens it. Per window. Restored by typing it (as real keys, so Dia's suggestions see it), then
+//     all selected, so typing replaces it.
+//   * Stays open when Dia loses focus (always on with the bar): Win+V's clipboard history, Alt+Tab, a
+//     click in another app. Dia closes its command bar when its window is deactivated; while the bar is
+//     open that WM_ACTIVATE(WA_INACTIVE) is kept from Dia's window, so for Dia the window never left
+//     and the box keeps focus: Win+V's paste lands in it. Escape or a click in Dia closes it.
+
+static thread_local std::map<HWND, std::wstring> t_barSaved;  // window -> text to bring back
+static thread_local winrt::weak_ref<muxc::RichEditBox> t_barBox;  // the open Ctrl+T bar's box
+static std::atomic<bool> g_arcPassEsc{false};  // let our own Escape through to Dia once
+static const UINT WM_ARC_ESC = WM_APP + 0x3b3;
+
+static std::wstring BoxText(const muxc::RichEditBox& box) {
+    winrt::hstring raw;
+    box.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
+    std::wstring t(raw);
+    while (!t.empty() && (t.back() == L'\r' || t.back() == L'\n')) t.pop_back();  // (RichEdit's own trailing \r)
+    return t;
+}
+
+static HWND BarWindow(const mux::UIElement& e) { return e && e.XamlRoot() ? TopWindowFor(e.XamlRoot()) : nullptr; }
+
+// The bar is closing without Enter: keep its text for next time.
+static void SaveBarText() {
+    if (!Engine_TweakOn(L"floatingBarRemember")) return;
+    auto box = t_barBox.get();
+    if (!box) return;
+    if (HWND w = BarWindow(box)) {
+        auto t = BoxText(box);
+        while (!t.empty() && iswspace(t.back())) t.pop_back();
+        t_barSaved[w] = t;
+    }
+}
+
+static void ForgetBarText(const mux::UIElement& e) {
+    if (HWND w = BarWindow(e)) t_barSaved.erase(w);
+}
+
+// Closes the bar as Escape does (a click on the backdrop, or Escape caught by the key hook).
+static void CloseBarKeepingText() {
+    SaveBarText();
+    t_newTabMode = false;
+    g_arcEnterSubmits = false;
+    g_arcPassEsc = true;
+    SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+}
+
+// Brings saved text back into the freshly emptied box: shown at once, then typed as real keys once Ctrl
+// (from Ctrl+T) is up, so Dia's query has it too, then all selected. Anything you type first wins.
+static thread_local winrt::event_token t_restoreToken{};
+static void RestoreBarText(const muxc::RichEditBox& box) {
+    if (!Engine_TweakOn(L"floatingBarRemember")) return;
+    HWND w = BarWindow(box);
+    auto it = t_barSaved.find(w);
+    if (it == t_barSaved.end() || it->second.empty()) return;
+    std::wstring text = it->second;
+    using winrt::Microsoft::UI::Text::TextSetOptions;
+    box.Document().SetText(TextSetOptions::None, text);
+    box.Document().Selection().SetRange(0, INT_MAX);
+    if (t_restoreToken) muxm::CompositionTarget::Rendering(t_restoreToken), t_restoreToken = {};
+    struct S { winrt::weak_ref<muxc::RichEditBox> box; std::wstring text; double deadline; bool typed = false; };
+    auto s = std::make_shared<S>(S{winrt::make_weak(box), text, NowMs() + 2500});
+    t_restoreToken = muxm::CompositionTarget::Rendering([s](auto&&, auto&&) {
+        bool done = NowMs() > s->deadline;
+        auto b = s->box.get();
+        if (!b || b != FocusedQueryBox().try_as<muxc::RichEditBox>() || BoxText(b) != s->text) done = true;  // closed, or you typed
+        else if (!s->typed && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
+            b.Document().Selection().SetRange(0, INT_MAX);  // typed over the shown copy: no flicker
+            std::vector<INPUT> in;
+            for (wchar_t ch : s->text) {
+                INPUT d{};
+                d.type = INPUT_KEYBOARD;
+                d.ki.wScan = ch;
+                d.ki.dwFlags = KEYEVENTF_UNICODE;
+                INPUT u = d;
+                u.ki.dwFlags |= KEYEVENTF_KEYUP;
+                in.push_back(d);
+                in.push_back(u);
+            }
+            SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+            s->typed = true;
+            s->deadline = NowMs() + 1500 + 5.0 * s->text.size();
+            // Typing changes the text on the way (each key): wait for the last one.
+            muxm::CompositionTarget::Rendering(t_restoreToken);
+            t_restoreToken = muxm::CompositionTarget::Rendering([s](auto&&, auto&&) {
+                auto b = s->box.get();
+                bool end = !b || NowMs() > s->deadline;
+                if (b && BoxText(b).rfind(s->text, 0) == 0) {  // (Dia may add its autocomplete after it)
+                    b.Document().Selection().SetRange(0, (int32_t)s->text.size());
+                    end = true;
+                    Log("Ctrl+T bar: text brought back (%zu chars)", s->text.size());
+                }
+                if (end) muxm::CompositionTarget::Rendering(t_restoreToken), t_restoreToken = {};
+            });
+            return;
+        }
+        if (done) muxm::CompositionTarget::Rendering(t_restoreToken), t_restoreToken = {};
+    });
+}
+
+// ---- Stays open when Dia loses focus
+static std::atomic<HWND> g_keepActive{nullptr};  // the window whose deactivation Dia isn't told of now
+static thread_local std::set<HWND> t_activeSubclassed;
+static thread_local std::set<HWND> t_swallowedInactive;  // windows Dia still believes active
+
+static LRESULT CALLBACK KeepActiveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ACTIVATE) {
+        if (LOWORD(wp) == WA_INACTIVE && g_keepActive.load() == h) {
+            if (t_swallowedInactive.insert(h).second) Log("Ctrl+T bar: window lost focus, kept open");
+            return 0;
+        }
+        if (LOWORD(wp) != WA_INACTIVE) t_swallowedInactive.erase(h);
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(h, KeepActiveProc, 0x4b41);
+        t_activeSubclassed.erase(h);
+        t_swallowedInactive.erase(h);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static void KeepBarWindowActive(HWND w) {
+    if (w && t_activeSubclassed.insert(w).second) SetWindowSubclass(w, KeepActiveProc, 0x4b41, 0);
+    HWND was = g_keepActive.exchange(w);
+    // The bar closed while Dia was away: tell Dia now, so it doesn't think it's still in front.
+    if (was && was != w && t_swallowedInactive.erase(was) && GetForegroundWindow() != was)
+        PostMessageW(was, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+}
+
+// ---- Backdrop
+// D2D's Gaussian blur as a composition effect (no Win2D in Dia): blurs what's behind the backdrop.
+struct BarBlurEffect : winrt::implements<BarBlurEffect, winrt::Windows::Graphics::Effects::IGraphicsEffect,
+                                         winrt::Windows::Graphics::Effects::IGraphicsEffectSource,
+                                         ABI::Windows::Graphics::Effects::IGraphicsEffectD2D1Interop> {
+    float sigma = 12;
+    winrt::Windows::Graphics::Effects::IGraphicsEffectSource source{nullptr};
+    winrt::hstring name = L"Blur";
+    winrt::hstring Name() { return name; }
+    void Name(winrt::hstring const& n) { name = n; }
+    IFACEMETHODIMP GetEffectId(GUID* id) override {
+        *id = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};  // CLSID_D2D1GaussianBlur
+        return S_OK;
+    }
+    IFACEMETHODIMP GetNamedPropertyMapping(LPCWSTR n, UINT* i, ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING* m) override {
+        if (_wcsicmp(n, L"BlurAmount") != 0) return E_INVALIDARG;
+        *i = 0;  // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
+        *m = ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+        return S_OK;
+    }
+    IFACEMETHODIMP GetPropertyCount(UINT* c) override {
+        *c = 3;
+        return S_OK;
+    }
+    IFACEMETHODIMP GetProperty(UINT i, ABI::Windows::Foundation::IPropertyValue** v) override {
+        wf::IInspectable p;
+        if (i == 0) p = wf::PropertyValue::CreateSingle(sigma);
+        else if (i == 1) p = wf::PropertyValue::CreateUInt32(1);  // D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+        else if (i == 2) p = wf::PropertyValue::CreateUInt32(1);  // D2D1_BORDER_MODE_HARD: no fading edges
+        else return E_INVALIDARG;
+        auto pv = p.as<wf::IPropertyValue>();
+        *v = reinterpret_cast<ABI::Windows::Foundation::IPropertyValue*>(winrt::detach_abi(pv));
+        return S_OK;
+    }
+    IFACEMETHODIMP GetSource(UINT i, ABI::Windows::Graphics::Effects::IGraphicsEffectSource** s) override {
+        if (i != 0 || !source) return E_INVALIDARG;
+        auto copy = source;
+        *s = reinterpret_cast<ABI::Windows::Graphics::Effects::IGraphicsEffectSource*>(winrt::detach_abi(copy));
+        return S_OK;
+    }
+    IFACEMETHODIMP GetSourceCount(UINT* c) override {
+        *c = 1;
+        return S_OK;
+    }
+};
+
+static thread_local winrt::weak_ref<muxc::Grid> t_backdrop;
+static thread_local float t_backdropSigma = -1;
+static thread_local winrt::weak_ref<mux::FrameworkElement> t_shadowedBar;
+static thread_local muxm::Shadow t_barShadowWas{nullptr};  // Dia's own, put back when the bar closes
+static thread_local winrt::Windows::Foundation::Numerics::float3 t_barTranslationWas{};
+
+static void UnshadowBar() {
+    if (auto bar = t_shadowedBar.get()) {
+        bar.Shadow(t_barShadowWas);
+        bar.Translation(t_barTranslationWas);
+    }
+    t_shadowedBar = nullptr;
+    t_barShadowWas = nullptr;
+}
+
+static float BarBlurSigma() {
+    if (!Engine_TweakOn(L"floatingBarBlur")) return 0;
+    auto v = Engine_TweakValue(L"floatingBarBlur");
+    return v == L"light" ? 6.f : v == L"strong" ? 22.f : 12.f;
+}
+static int BarDimPercent() {
+    if (!Engine_TweakOn(L"floatingBarDim")) return 0;
+    int p = _wtoi(Engine_TweakValue(L"floatingBarDim").c_str());
+    return (std::clamp)(p, 0, 90);
+}
+
+static void HideBarBackdrop() {
+    if (auto g = t_backdrop.get()) {
+        g.Opacity(0);  // (fades: OpacityTransition)
+        g.IsHitTestVisible(false);
+    }
+    UnshadowBar();
+}
+
+// The bar is open and placed: the backdrop over the page behind it (Dia's popover canvas, under every
+// popover in it), sized to the page: right of the sidebar when it's docked, else the whole window.
+static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
+    float sigma = BarBlurSigma();
+    int dim = BarDimPercent();
+    if (sigma <= 0 && dim <= 0) return HideBarBackdrop();
+    auto panel = muxm::VisualTreeHelper::GetParent(layout).try_as<muxc::Panel>();
+    if (!panel) return;
+    auto g = t_backdrop.get();
+    if (!g) {
+        g = muxc::Grid();
+        g.Name(L"DiaTweaksBarBackdrop");
+        mux::ScalarTransition fade;
+        fade.Duration(std::chrono::milliseconds(140));
+        g.OpacityTransition(fade);
+        g.Opacity(0);
+        g.PointerPressed([](auto&&, mux::Input::PointerRoutedEventArgs const& e) {
+            e.Handled(true);
+            Log("Ctrl+T bar: closed by a click on the backdrop");
+            CloseBarKeepingText();
+        });
+        t_backdrop = winrt::make_weak(g);
+        t_backdropSigma = -1;
+    }
+    if (muxm::VisualTreeHelper::GetParent(g) != panel) {
+        if (auto old = muxm::VisualTreeHelper::GetParent(g).try_as<muxc::Panel>()) {
+            uint32_t i;
+            if (old.Children().IndexOf(g, i)) old.Children().RemoveAt(i);
+        }
+        panel.Children().InsertAt(0, g);
+        muxc::Canvas::SetZIndex(g, -1);
+    }
+    // The page's area, in the canvas.
+    double areaL = 0;
+    if (SidebarDocked(layout.XamlRoot()))
+        if (auto sb = FindInRoot(L"SidebarBorder", layout.XamlRoot()))
+            try {
+                areaL = (std::max)(0.0, (double)sb.TransformToVisual(panel).TransformPoint({0, 0}).X + sb.ActualWidth());
+            } catch (...) {
+            }
+    double w = (std::max)(0.0, panel.ActualWidth() - areaL), h = panel.ActualHeight();
+    if (std::abs(muxc::Canvas::GetLeft(g) - areaL) > 0.5) muxc::Canvas::SetLeft(g, areaL);
+    if (std::abs(g.Width() - w) > 0.5 || std::isnan(g.Width())) g.Width(w);
+    if (std::abs(g.Height() - h) > 0.5 || std::isnan(g.Height())) g.Height(h);
+    // Dim: the grid's own background. Blur: a sprite on top that blurs what's behind (the dimmed page).
+    winrt::Windows::UI::Color black{(uint8_t)(dim * 255 / 100), 0, 0, 0};
+    auto bg = g.Background().try_as<muxm::SolidColorBrush>();
+    if (!bg || bg.Color() != black) g.Background(muxm::SolidColorBrush(black));
+    if (sigma != t_backdropSigma) {
+        using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
+        t_backdropSigma = sigma;
+        if (sigma <= 0) {
+            ElementCompositionPreview::SetElementChildVisual(g, nullptr);
+        } else {
+            try {
+                auto comp = ElementCompositionPreview::GetElementVisual(g).Compositor();
+                auto fx = winrt::make_self<BarBlurEffect>();
+                fx->sigma = sigma;
+                fx->source = winrt::Microsoft::UI::Composition::CompositionEffectSourceParameter(L"backdrop");
+                auto brush = comp.CreateEffectFactory(fx.as<winrt::Windows::Graphics::Effects::IGraphicsEffect>()).CreateBrush();
+                brush.SetSourceParameter(L"backdrop", comp.CreateBackdropBrush());
+                auto sprite = comp.CreateSpriteVisual();
+                sprite.Brush(brush);
+                sprite.RelativeSizeAdjustment({1, 1});
+                ElementCompositionPreview::SetElementChildVisual(g, sprite);
+            } catch (winrt::hresult_error const& e) {
+                Log("Ctrl+T bar: blur failed 0x%08x", (unsigned)e.code());
+            }
+        }
+    }
+    g.IsHitTestVisible(true);
+    if (g.Opacity() != 1) g.Opacity(1);
+    // The bar's shadow, over the backdrop.
+    if (t_shadowedBar.get() != bar) {
+        UnshadowBar();
+        t_barShadowWas = bar.Shadow();
+        t_barTranslationWas = bar.Translation();
+        bar.Shadow(muxm::ThemeShadow());
+        bar.Translation({0, 0, 32});
+        t_shadowedBar = winrt::make_weak(bar);
+    }
+}
+
+// Dia hid the bar (Escape, a click, Enter): the backdrop goes, and the text is kept unless Enter opened it.
+static void BarLayoutClosed() {
+    HideBarBackdrop();
+    if (t_newTabMode) SaveBarText();
+}
+
 static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     try {
         if (msg == WM_ARC_CTRL_T) {
@@ -8218,6 +8537,9 @@ static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // The hook went by a flag up to a tick old: focus left the box since, so give the Enter back.
             if (t_newTabMode && FocusedQueryBox()) SubmitInNewTab();
             else g_arcEnterSubmits = false, SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        } else if (msg == WM_ARC_ESC) {
+            if (t_newTabMode && FocusedQueryBox()) CloseBarKeepingText();
+            else g_arcPassEsc = true, SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
         }
     } catch (...) {
     }
@@ -8237,7 +8559,8 @@ static LRESULT CALLBACK ArcKeyHook(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
         auto* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
         // (Our own Ctrl+L / Alt+Enter never match below, so they can't loop.)
-        if ((k->vkCode == 'T' || k->vkCode == VK_RETURN) && DiaIsForeground()) {
+        if (k->vkCode == VK_ESCAPE && g_arcPassEsc.exchange(false)) return CallNextHookEx(nullptr, code, wp, lp);
+        if ((k->vkCode == 'T' || k->vkCode == VK_RETURN || k->vkCode == VK_ESCAPE) && DiaIsForeground()) {
             bool ctrl = GetAsyncKeyState(VK_CONTROL) & 0x8000, alt = GetAsyncKeyState(VK_MENU) & 0x8000,
                  shift = GetAsyncKeyState(VK_SHIFT) & 0x8000;
             if (k->vkCode == 'T' && ctrl && !alt && !shift && g_arcPassCtrlT.exchange(false)) {
@@ -8248,6 +8571,11 @@ static LRESULT CALLBACK ArcKeyHook(int code, WPARAM wp, LPARAM lp) {
             }
             if (k->vkCode == VK_RETURN && !ctrl && !alt && !shift && g_arcEnterSubmits.exchange(false)) {
                 PostMessageW(g_arcMsgWnd, WM_ARC_ENTER, 0, 0);
+                return 1;
+            }
+            // Escape in the bar: its text is kept first (see CloseBarKeepingText), then Dia gets it.
+            if (k->vkCode == VK_ESCAPE && !ctrl && !alt && !shift && g_arcEnterSubmits.load()) {
+                PostMessageW(g_arcMsgWnd, WM_ARC_ESC, 0, 0);
                 return 1;
             }
         }
@@ -8278,6 +8606,7 @@ static void SetArcKeys(bool on) {
         g_arcHooks.Stop();
         g_arcPassCtrlT = false;
         g_arcEnterSubmits = false;
+        g_arcPassEsc = false;
     } else if (!g_arcHooks.Start(nullptr, ArcKeyHook)) {
         failed = true;
         Log("Arc keys: hook failed %lu", g_arcHooks.Error());
@@ -8286,10 +8615,139 @@ static void SetArcKeys(bool on) {
     }
 }
 
+// ---------------------------------------------------------------- Undo closing a tab
+// Ctrl+Z right after a tab closes brings it back (Dia's own Reopen Closed Tab, Ctrl+Shift+T), as long as
+// you haven't typed or clicked since. After DiaTweaks' Undo Closing a Tab (macOS); ported from upstream's
+// feat/ctrl-spaces-undo-close-81 (undo part only). A close is a tab row leaving the sidebar's lists
+// (Ctrl+W, ✕, middle-click, the menu: all the same). In Dia's own text boxes (the address bar...) with
+// something to undo, Ctrl+Z stays theirs. The hook thread runs only while the tweak is on.
+static const ULONG_PTR kKeysTag = 0x44544B59;  // marks the keys we send ('DTKY'): the hook lets them by
+static std::atomic<bool> g_undoClose{false};
+static std::atomic<bool> g_undoArmed{false};  // a tab just closed and nothing typed or clicked since
+static std::atomic<bool> g_textUndo{false};   // focus in Dia's own text box, with something to undo
+
+static bool IsModifierKey(DWORD vk) {
+    switch (vk) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU: case VK_LWIN: case VK_RWIN: case VK_CAPITAL:
+        return true;
+    }
+    return false;
+}
+
+static LRESULT CALLBACK UndoCloseKeyHook(int code, WPARAM wp, LPARAM lp) {
+    if (code != HC_ACTION || !(wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) return CallNextHookEx(nullptr, code, wp, lp);
+    auto* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
+    if (k->dwExtraInfo == kKeysTag || IsModifierKey(k->vkCode)) return CallNextHookEx(nullptr, code, wp, lp);
+    bool armed = g_undoArmed.exchange(false);  // any key but a modifier: too late to undo after it
+    bool ctrl = GetAsyncKeyState(VK_CONTROL) & 0x8000, alt = GetAsyncKeyState(VK_MENU) & 0x8000,
+         shift = GetAsyncKeyState(VK_SHIFT) & 0x8000,
+         win = (GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
+    if (k->vkCode == 'Z' && ctrl && !alt && !shift && !win && armed && g_undoClose && !g_textUndo && DiaIsForeground()) {
+        INPUT in[4]{};
+        WORD vks[4] = {VK_SHIFT, 'T', 'T', VK_SHIFT};
+        for (int i = 0; i < 4; i++) {
+            in[i].type = INPUT_KEYBOARD;
+            in[i].ki.wVk = vks[i];
+            in[i].ki.dwFlags = (i >= 2) ? KEYEVENTF_KEYUP : 0;
+            in[i].ki.dwExtraInfo = kKeysTag;
+        }
+        SendInput(4, in, sizeof(INPUT));  // (Ctrl is held)
+        return 1;
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static LRESULT CALLBACK UndoCloseMouseHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN))
+        g_undoArmed = false;  // a click: too late to undo after it (a click on ✕ closes after this)
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static LowLevelHookThread g_undoHooks;
+static bool PeekWindowShown();
+static HWND TopWindowFor(const mux::XamlRoot& root);
+
+static void SetUndoClose(bool on) {
+    g_undoClose = on;
+    if (!on) g_undoArmed = false;
+    static DWORD owner = 0;  // (one UI thread starts and stops the hooks)
+    if (!owner) {
+        if (!on) return;
+        owner = GetCurrentThreadId();
+    }
+    if (GetCurrentThreadId() != owner) return;
+    static bool failed = false;
+    if (!on) failed = false;
+    if (on == g_undoHooks.Running() || (on && failed)) return;
+    if (!on) {
+        g_undoHooks.Stop();
+    } else if (!g_undoHooks.Start(UndoCloseMouseHook, UndoCloseKeyHook)) {
+        failed = true;
+        Log("undo close: hook failed %lu", g_undoHooks.Error());
+    } else {
+        Log("undo close: hook on");
+    }
+}
+
+// Tab rows on this thread (all of them: other spaces' too, folders' too), counted when the tree changes.
+static int CountTabRows() {
+    std::set<void*> seen;
+    for (auto h : FindNodes(L"RowsPanel"))
+        if (auto rows = Obj<mux::FrameworkElement>(h))
+            FirstIn(rows, [&](const mux::FrameworkElement& fe) {
+                if (auto uc = fe.try_as<muxc::UserControl>())
+                    if (auto g = uc.Content().try_as<muxc::Grid>(); g && g.ColumnDefinitions().Size() == 5)
+                        seen.insert(winrt::get_abi(fe));
+                return false;
+            });
+    return (int)seen.size();
+}
+
+// Dia's own text box (or rich box) focused in the active window, with something to undo.
+static bool FocusedTextCanUndo() {
+    HWND fg = GetForegroundWindow();
+    std::set<void*> roots;
+    for (auto h : FindNodes(L"RowsPanel")) {
+        auto fe = Obj<mux::FrameworkElement>(h);
+        auto root = fe ? fe.XamlRoot() : nullptr;
+        if (!root || !roots.insert(winrt::get_abi(root)).second || TopWindowFor(root) != fg) continue;
+        auto f = mux::Input::FocusManager::GetFocusedElement(root);
+        if (auto tb = f.try_as<muxc::TextBox>()) return tb.CanUndo();
+        if (auto rb = f.try_as<muxc::RichEditBox>()) return rb.Document().CanUndo();
+        return false;
+    }
+    return false;
+}
+
+static void UpdateUndoClose() {
+    static thread_local unsigned long long revision = 0;
+    static thread_local int rows = -1;
+    static thread_local ULONGLONG peekSeen = 0;
+    if (!g_undoClose) {
+        rows = -1;
+        return;
+    }
+    if (PeekWindowShown()) peekSeen = GetTickCount64();  // (Peek closes its own tab: not one to bring back)
+    if (g_undoArmed) g_textUndo = FocusedTextCanUndo();
+    auto rev = Engine_TreeRevision();
+    if (rev == revision && rows >= 0) return;
+    revision = rev;
+    int n = CountTabRows();
+    if (rows >= 0 && n < rows && GetTickCount64() - peekSeen > 1500) {
+        g_textUndo = FocusedTextCanUndo();
+        g_undoArmed = true;
+        Log("undo close: %d -> %d tab rows, Ctrl+Z reopens", rows, n);
+    }
+    rows = n;
+}
+
 // The empty-bar mode ends when the command bar closes. (And the key hook hears where it stands.)
 static void UpdateNewTabMode() {
-    if (t_newTabMode && !t_clearToken && !FocusedQueryBox()) t_newTabMode = false;
+    auto box = t_newTabMode && !t_clearToken ? FocusedQueryBox() : nullptr;
+    if (t_newTabMode && !t_clearToken && !box) t_newTabMode = false;
     g_arcEnterSubmits = t_newTabMode && !t_clearToken;  // (the box is focused: just checked)
+    KeepBarWindowActive(box && Engine_TweakOn(L"floatingNewTab") ? BarWindow(box) : nullptr);
 }
 
 // The sidebar's "+ New tab" button does what Ctrl+T does: with Floating New Tab on, the floating bar
@@ -8868,6 +9326,7 @@ static void UpdateCaptionsForToolbar();
 static HWND TopWindowFor(const mux::XamlRoot& root);
 static HWND t_peekWindow = nullptr;
 void Ui_SetPeekWindow(HWND w) { t_peekWindow = w; }
+static bool PeekWindowShown() { return t_peekWindow != nullptr; }
 
 // Peek's preview window can't be resized, maximized or minimized (its edges, a double-click, Win+Up...).
 // False until WinUI has made its AppWindow.
@@ -9422,6 +9881,9 @@ bool Ui_Tick() {
         SetArcKeys(Engine_TweakOn(L"floatingNewTab"));
         if ((Engine_TweakOn(L"floatingNewTab") || ArcWindowsOn()) && !ArcSidebarOn())
             HookCommandBarPopovers();  // (Arc mode hooks them already)
+        stage = "undoClose";
+        SetUndoClose(Engine_TweakOn(L"undoCloseTab"));
+        UpdateUndoClose();
         stage = "newTab";
         UpdateNewTabMode();
         if (tick % 4 == 0) HookSidebarNewTabButtons(), UpdateSidebarNoDrag();
