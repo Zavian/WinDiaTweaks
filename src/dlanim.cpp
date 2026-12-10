@@ -240,6 +240,7 @@ struct HostSeen {
 };
 thread_local std::vector<HostSeen> t_hostSeen;
 thread_local size_t t_loggedHosts = ~(size_t)0;
+thread_local double t_firstTick = 0;
 
 void Started(const mux::FrameworkElement& host, const char* why) {
     double now = NowMs();
@@ -334,10 +335,10 @@ void DownloadAnim_Tick() {
                 if (h.host.get() == host) seen = &h;
             if (!seen) {
                 t_hostSeen.push_back({href, vis});
-                if (vis && t_primed) Started(host, "button added");  // (a button made for the first download)
                 continue;
             }
-            if (vis && !seen->visible && t_primed) Started(host, "button shown");
+            // (not in the first seconds: the Downloads button tweak moves and re-shows the button then)
+            if (vis && !seen->visible && t_primed && NowMs() - t_firstTick > 5000) Started(host, "button shown");
             seen->visible = vis;
         }
         if (auto p = t_pending.get()) {
@@ -347,6 +348,7 @@ void DownloadAnim_Tick() {
             t_loggedHosts = t_hosts.size();
             Log("download animation: %d downloads button(s) found", (int)t_loggedHosts);
         }
+        if (!t_primed) t_firstTick = NowMs();
         t_primed = true;
     } catch (winrt::hresult_error const& e) {
         Log("download animation: tick 0x%08lx", (unsigned long)e.code());
