@@ -69,6 +69,7 @@ std::wstring Ui_HoveredLink(HWND top);
 
 // Peek's preview window (or null): the toolbar-hiding tweaks leave its toolbar alone.
 void Ui_SetPeekWindow(HWND w);
+HWND Ui_PeekWindow();  // Peek's preview window, or null
 // Peek's preview window: no resizing, maximizing or minimizing (false until WinUI has its AppWindow).
 bool Ui_PeekFixedSize(HWND w);
 
@@ -101,6 +102,10 @@ void Closed_Tick();
 // ---- provided by downloads.cpp (Downloads button: by the logo, with Dia's list opened under it)
 // Runs every timer tick on each UI thread.
 void Downloads_Tick();
+
+// ---- provided by unfocused.cpp (Dim when unfocused: the chrome fades while the window isn't in front)
+// Runs every timer tick on each UI thread.
+void Unfocused_Tick();
 
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
