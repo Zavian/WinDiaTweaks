@@ -102,6 +102,12 @@ void Closed_Tick();
 // Runs every timer tick on each UI thread.
 void Downloads_Tick();
 
+// ---- provided by layout.cpp (Layout: tab sizes and spacing changed live, their editor, and grain)
+// Runs every timer tick on each UI thread.
+void Layout_Tick();
+// Asks the next browser window to open the Layout editor (called from Settings > Patches).
+void Layout_OpenEditor();
+
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
 void Peek_Tick();
