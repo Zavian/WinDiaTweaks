@@ -9411,6 +9411,7 @@ static HWND TopWindowFor(const mux::XamlRoot& root);
 static HWND t_peekWindow = nullptr;
 void Ui_SetPeekWindow(HWND w) { t_peekWindow = w; }
 static bool PeekWindowShown() { return t_peekWindow != nullptr; }
+HWND Ui_PeekWindow() { return t_peekWindow; }
 
 // Peek's preview window can't be resized, maximized or minimized (its edges, a double-click, Win+Up...).
 // False until WinUI has made its AppWindow.
@@ -9987,6 +9988,8 @@ bool Ui_Tick() {
         Downloads_Tick();
         stage = "layout";
         Layout_Tick();
+        stage = "unfocusedDim";
+        Unfocused_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
