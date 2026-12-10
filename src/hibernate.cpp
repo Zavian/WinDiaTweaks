@@ -26,6 +26,7 @@
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
@@ -265,8 +266,8 @@ Tracked& TrackedFor(const muxc::UserControl& uc, const RowInfo& r, ULONGLONG now
     Tracked t{winrt::make_weak(uc), now};
     // Seen for the first time: as idle as the record says (a tab left alone before Dia restarted).
     if (long long used = LastUsed(TitleKey(r.title)); used > 0) {
-        long long ago = std::max(0ll, WallNow() - used);
-        ULONGLONG agoMs = (ULONGLONG)std::min(ago, 365ll * 24 * 3600) * 1000;
+        long long ago = (std::max)(0ll, WallNow() - used);
+        ULONGLONG agoMs = (ULONGLONG)(std::min)(ago, 365ll * 24 * 3600) * 1000;
         t.lastActive = agoMs < now ? now - agoMs : 1;
     } else {
         MarkUsed(TitleKey(r.title), WallNow());
@@ -341,7 +342,7 @@ void ShowNote(const mux::XamlRoot& root, int n) {
         box.Measure({10000, 10000});
         auto size = root.Size();
         pop.HorizontalOffset(16);
-        pop.VerticalOffset(std::max(0.0, (double)size.Height - box.DesiredSize().Height - 64));  // (above the sidebar's bottom row)
+        pop.VerticalOffset((std::max)(0.0, (double)size.Height - box.DesiredSize().Height - 64));  // (above the sidebar's bottom row)
         auto weak = winrt::make_weak(pop);
         box.Tapped([weak](auto&&, auto&&) {
             if (auto p = weak.get()) p.IsOpen(false);
