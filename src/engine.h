@@ -102,6 +102,9 @@ void Closed_Tick();
 // Runs every timer tick on each UI thread.
 void Downloads_Tick();
 
+// ---- provided by dlanim.cpp (Download animation: a chip flies into the downloads button)
+void DownloadAnim_Tick();
+
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
 void Peek_Tick();

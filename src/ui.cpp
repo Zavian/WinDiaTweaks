@@ -9439,6 +9439,8 @@ bool Ui_Tick() {
         Closed_Tick();
         stage = "downloadsButton";
         Downloads_Tick();
+        stage = "downloadAnimation";
+        DownloadAnim_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
