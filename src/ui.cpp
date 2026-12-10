@@ -8257,6 +8257,7 @@ static std::wstring BoxText(const muxc::RichEditBox& box) {
 
 static HWND BarWindow(const mux::UIElement& e) { return e && e.XamlRoot() ? TopWindowFor(e.XamlRoot()) : nullptr; }
 
+static thread_local bool t_barSaveDone = false;
 // The bar is closing without Enter: keep its text for next time.
 static void SaveBarText() {
     if (!Engine_TweakOn(L"floatingBarRemember")) return;
@@ -8276,7 +8277,10 @@ static void ForgetBarText(const mux::UIElement& e) {
 // Closes the bar as Escape does (a click on the backdrop, or Escape caught by the key hook).
 static void CloseBarKeepingText() {
     SaveBarText();
-    t_newTabMode = false;
+    // New-tab mode stays on until Dia has really closed the bar (UpdateNewTabMode): turned off now, the
+    // bar was put back to Dia's own size for a moment, or kept open stretched if the Escape missed.
+    t_barSaveDone = true;  // (saved here: the close itself mustn't save again)
+    if (auto box = t_barBox.get()) box.Focus(mux::FocusState::Programmatic);  // the Escape goes to the bar
     g_arcEnterSubmits = false;
     g_arcPassEsc = true;
     SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
@@ -8339,18 +8343,34 @@ static void RestoreBarText(const muxc::RichEditBox& box) {
 static std::atomic<HWND> g_keepActive{nullptr};  // the window whose deactivation Dia isn't told of now
 static thread_local std::set<HWND> t_activeSubclassed;
 static thread_local std::set<HWND> t_swallowedInactive;  // windows Dia still believes active
+static thread_local std::map<HWND, HWND> t_focusWas;     // (and which of its child windows had the keyboard)
 
 static LRESULT CALLBACK KeepActiveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_ACTIVATE) {
         if (LOWORD(wp) == WA_INACTIVE && g_keepActive.load() == h) {
-            if (t_swallowedInactive.insert(h).second) Log("Ctrl+T bar: window lost focus, kept open");
+            if (t_swallowedInactive.insert(h).second) {
+                HWND f = GetFocus();  // (still ours: WM_KILLFOCUS comes after this)
+                t_focusWas[h] = f && (f == h || IsChild(h, f)) ? f : nullptr;
+                Log("Ctrl+T bar: window lost focus, kept open");
+            }
             return 0;
         }
-        if (LOWORD(wp) != WA_INACTIVE) t_swallowedInactive.erase(h);
+        if (LOWORD(wp) != WA_INACTIVE && t_swallowedInactive.erase(h)) {
+            // Back: Dia never saw it leave, so it won't hand the keyboard back to its input window itself
+            // (Windows gives it to the top window). Done here, before Win+V's Ctrl+V arrives.
+            LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            HWND f = t_focusWas[h];
+            t_focusWas.erase(h);
+            if (f && IsWindow(f)) SetFocus(f);
+            if (auto box = t_barBox.get()) box.Focus(mux::FocusState::Programmatic);
+            Log("Ctrl+T bar: window back, keyboard to the bar (%p)", (void*)f);
+            return r;
+        }
     } else if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(h, KeepActiveProc, 0x4b41);
         t_activeSubclassed.erase(h);
         t_swallowedInactive.erase(h);
+        t_focusWas.erase(h);
     }
     return DefSubclassProc(h, msg, wp, lp);
 }
@@ -8359,7 +8379,7 @@ static void KeepBarWindowActive(HWND w) {
     if (w && t_activeSubclassed.insert(w).second) SetWindowSubclass(w, KeepActiveProc, 0x4b41, 0);
     HWND was = g_keepActive.exchange(w);
     // The bar closed while Dia was away: tell Dia now, so it doesn't think it's still in front.
-    if (was && was != w && t_swallowedInactive.erase(was) && GetForegroundWindow() != was)
+    if (was && was != w && t_swallowedInactive.erase(was) && (t_focusWas.erase(was), GetForegroundWindow() != was))
         PostMessageW(was, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
 }
 
@@ -8553,7 +8573,8 @@ static void UpdateBarBackdrop(const mux::FrameworkElement& layout, const mux::Fr
 // Dia hid the bar (Escape, a click, Enter): the backdrop goes, and the text is kept unless Enter opened it.
 static void BarLayoutClosed() {
     HideBarBackdrop();
-    if (t_newTabMode) SaveBarText();
+    if (t_newTabMode && !t_barSaveDone) SaveBarText();
+    t_barSaveDone = false;
 }
 
 static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
