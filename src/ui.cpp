@@ -9994,6 +9994,8 @@ bool Ui_Tick() {
         Unfocused_Tick();
         stage = "downloadAnimation";
         DownloadAnim_Tick();
+        stage = "hibernate";
+        Hibernate_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
