@@ -606,6 +606,8 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
         controls.Children().Append(box);
     } else if (key == L"profileEmoji") {
         // (its option holds every profile's emoji: chosen in Settings > Profiles and the profile menu, not here)
+    } else if (key == L"layout") {
+        // (its option holds every size set in the Layout editor, opened from the row below: not a text box)
     } else if (!t.value.empty()) {
         muxc::TextBox box;
         box.Text(t.value);
@@ -1207,6 +1209,10 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
     }
+    if (sections.count(L"Layout"))
+        sections[L"Layout"].push_back(ButtonRow(L"\xE70F", L"Layout editor",
+                                                L"Tab sizes, spacing and grain, changed live in your browser window.",
+                                                L"Open editor", [] { Layout_OpenEditor(); }));
     for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
 
     stack.Children().Append(Section(
@@ -9981,6 +9987,8 @@ bool Ui_Tick() {
         Closed_Tick();
         stage = "downloadsButton";
         Downloads_Tick();
+        stage = "layout";
+        Layout_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();
