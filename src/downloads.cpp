@@ -136,6 +136,13 @@ void Downloads_Tick() {
                 if (!host || host.XamlRoot() != logo.XamlRoot()) continue;
                 auto parent = muxm::VisualTreeHelper::GetParent(host).try_as<muxc::Panel>();
                 if (!parent || parent == panel) continue;
+                // One button per window: Peek's preview brings a second toolbar, with its own downloads
+                // button, into the same window. The one already moved stays; another takes its place only
+                // once its toolbar is gone (dropped above).
+                bool holdsOne = false;
+                for (auto const& c : panel.Children())
+                    if (auto fe = c.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"DownloadsHost") holdsOne = true;
+                if (holdsOne) continue;
                 uint32_t i = 0;
                 if (!parent.Children().IndexOf(host, i)) continue;
                 parent.Children().RemoveAt(i);
