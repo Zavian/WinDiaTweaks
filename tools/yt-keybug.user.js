@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         YT key bug catcher (Dia Tweaks debug)
 // @namespace    dia-tweaks-debug
-// @version      1.0
+// @version      1.1
+// @updateURL    https://raw.githubusercontent.com/Zavian/WinDiaTweaks/tools/yt-keybug/tools/yt-keybug.user.js
+// @downloadURL  https://raw.githubusercontent.com/Zavian/WinDiaTweaks/tools/yt-keybug/tools/yt-keybug.user.js
 // @description  Records YouTube key presses, focus and pause calls. When an arrow key pauses a video, saves the record to Downloads (yt-keybug-*.txt) and shows a toast. Ctrl+Alt+Shift+Y saves one by hand.
 // @match        https://www.youtube.com/*
 // @run-at       document-start
@@ -45,11 +47,35 @@
     P.play = function () { push({ ev: 'play()', stack: stack() }); return play.apply(this, arguments); };
   } catch (err) { push({ ev: 'patch-failed', err: String(err) }); }
 
+  // Volume / mute changes on a playing video. flipped=true: it went from playing to paused inside the
+  // setter with no JS pause(), i.e. Chromium's autoplay rule paused it ("Unmuting failed...").
+  try {
+    const proto = W.HTMLMediaElement.prototype;
+    for (const prop of ['volume', 'muted']) {
+      const d = Object.getOwnPropertyDescriptor(proto, prop);
+      Object.defineProperty(proto, prop, {
+        ...d,
+        set(value) {
+          const before = d.get.call(this), wasPaused = this.paused;
+          d.set.call(this, value);
+          if (wasPaused) return;
+          const flipped = this.paused;
+          if (before === d.get.call(this) && !flipped) return;
+          const ua = navigator.userActivation;
+          push({ ev: 'set ' + prop, from: before, to: d.get.call(this), flipped, muted: this.muted, volume: this.volume,
+                 active: ua && ua.isActive, everActive: ua && ua.hasBeenActive, stack: flipped ? stack() : undefined });
+        },
+      });
+    }
+  } catch (err) { push({ ev: 'volume-patch-failed', err: String(err) }); }
+
   // A pause within 600 ms of an arrow key = the bug (other keys around it are kept in the record).
   let lastSave = -1e9;
   W.addEventListener('pause', (e) => {
     if (!(e.target instanceof W.HTMLVideoElement)) return;
-    push({ ev: 'PAUSED', target: desc(e.target) });
+    const ua = navigator.userActivation;
+    push({ ev: 'PAUSED', target: desc(e.target), muted: e.target.muted, volume: e.target.volume,
+           active: ua && ua.isActive, everActive: ua && ua.hasBeenActive });
     const recent = log.filter(o => (o.ev === 'keydown' || o.ev === 'keyup') && now() - o.t < 600);
     const arrow = recent.some(o => /^Arrow/.test(o.key));
     if (arrow && now() - lastSave > 60000) { lastSave = now(); save('arrow-paused'); }
