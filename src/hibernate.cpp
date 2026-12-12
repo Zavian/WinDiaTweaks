@@ -240,8 +240,9 @@ std::vector<RowInfo> ScanRows() {
 
 struct Tracked {
     winrt::weak_ref<muxc::UserControl> row;
-    ULONGLONG lastActive = 0;  // GetTickCount64 when last the active tab (or when first seen)
-    float applied = 1.0f;      // the opacity last set on its visual
+    ULONGLONG lastActive = 0;  // GetTickCount64 when last the active tab, its title changed, or first seen
+    float applied = -1.0f;     // the opacity last set on its visual (-1: unknown, set it whatever it is)
+    std::wstring title;        // its title when last seen
 };
 thread_local std::vector<Tracked> t_tracked;
 thread_local ULONGLONG t_lastScan = 0;
@@ -260,12 +261,18 @@ void FadeTo(Tracked& t, const mux::UIElement& el, float to) {
     }
 }
 
+double Uptime();
+
 Tracked& TrackedFor(const muxc::UserControl& uc, const RowInfo& r, ULONGLONG now) {
     for (auto& t : t_tracked)
         if (auto u = t.row.get(); u && u == uc) return t;
     Tracked t{winrt::make_weak(uc), now};
-    // Seen for the first time: as idle as the record says (a tab left alone before Dia restarted).
-    if (long long used = LastUsed(TitleKey(r.title)); used > 0) {
+    t.title = r.title;
+    // Seen for the first time. A tab Dia restored as it opened is as idle as the record says (left alone
+    // before Dia restarted); any other is new (just opened, or a row Dia made again for a tab, which
+    // can carry the title of a tab closed long ago): used now.
+    long long used = Uptime() < 180 ? LastUsed(TitleKey(r.title)) : -1;
+    if (used > 0) {
         long long ago = (std::max)(0ll, WallNow() - used);
         ULONGLONG agoMs = (ULONGLONG)(std::min)(ago, 365ll * 24 * 3600) * 1000;
         t.lastActive = agoMs < now ? now - agoMs : 1;
@@ -426,6 +433,11 @@ void Hibernate_Tick() {
         long long wall = WallNow();
         for (auto& r : rows) {
             auto& t = TrackedFor(r.uc, r, now);
+            if (TitleKey(r.title) != TitleKey(t.title)) {  // navigated, or Dia reused the row for another tab: awake (a count like "(3) " doesn't count)
+                t.title = r.title;
+                t.lastActive = now;
+                MarkUsed(TitleKey(r.title), wall);
+            }
             if (r.active || r.audible) {
                 t.lastActive = now;
                 MarkUsed(TitleKey(r.title), wall);
